@@ -1,11 +1,11 @@
 <?php
 
-use App\Http\Controllers\FirmaController;
 use App\Http\Controllers\FacturacionElectronicaController;
 use App\Http\Controllers\OwnerController;
 use App\Http\Controllers\ResellerController;
 use App\Http\Controllers\AuthController;
 use App\Http\Controllers\OnboardingController;
+use App\Http\Controllers\WhatsAppController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
@@ -37,30 +37,21 @@ Route::get('/health', function () {
     ]);
 });
 
-// Diagnóstico de base de datos e integraciones (público: NO expone nombres de tabla ni errores crudos)
+// Diagnóstico mínimo de base de datos (público). No revela tablas, errores ni qué integraciones
+// o claves están configuradas: eso solo sirve a un atacante para elegir por dónde entrar.
 Route::get('/health/db', function () {
     $dbConnected = false;
-    $tablesCount = 0;
     try {
         DB::connection()->getPdo();
         $dbConnected = true;
-        $tablesCount = count(DB::select("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"));
     } catch (\Throwable $e) {
         \Log::warning('health.db check failed: ' . $e->getMessage());
     }
 
     return response()->json([
         'status' => 'ok',
-        'database' => [
-            'connected' => $dbConnected,
-            'tables_count' => $tablesCount,
-        ],
-        'integrations' => [
-            'resend_email' => !empty(env('RESEND_API_KEY')),
-            'supabase_storage' => !empty(env('SUPABASE_SERVICE_ROLE_KEY')),
-            'keep_alive' => true
-        ],
-        'timestamp' => now()->toIso8601String()
+        'database' => ['connected' => $dbConnected],
+        'timestamp' => now()->toIso8601String(),
     ]);
 });
 
@@ -99,10 +90,8 @@ Route::post('/v1/auth/login', [AuthController::class, 'login'])->middleware('thr
 Route::post('/v1/auth/register', [AuthController::class, 'register'])->middleware('throttle:6,1');
 Route::middleware('auth:sanctum')->post('/v1/auth/logout', [AuthController::class, 'logout']);
 
-// Firma directa de XML suelto (usada por integraciones externas, no por el flujo normal del talonario)
-Route::group(['middleware' => 'app'], function () {
-    Route::post('/v1/sign/xml', [FirmaController::class,'ProcesarFirma']);
-});
+// Nota de seguridad: el antiguo endpoint público /v1/sign/xml se eliminó. Recibía la firma .p12
+// sin autenticación y la escribía en public/. Toda firma pasa ahora por /v1/facturacion/* con sesión.
 
 // Rutas de Onboarding (configurar RUC del emisor + subir firma .p12)
 Route::middleware(['auth:sanctum'])->prefix('v1/onboarding')->group(function () {
@@ -130,6 +119,22 @@ Route::middleware(['auth:sanctum', 'account.status'])->prefix('v1/facturacion')-
     Route::get('/tomos', [FacturacionElectronicaController::class, 'listarTomos']);
     Route::get('/clientes-frecuentes', [FacturacionElectronicaController::class, 'listarClientesFrecuentes']);
     Route::get('/comprobantes/{claveAcceso}/xml', [FacturacionElectronicaController::class, 'descargarXml']);
+    Route::get('/comprobantes/{claveAcceso}/ride', [FacturacionElectronicaController::class, 'descargarRide']);
+});
+
+// PDF de la factura (RIDE) para el cliente final: enlace público firmado (vence a los 30 días).
+Route::get('v1/ride/{claveAcceso}', [FacturacionElectronicaController::class, 'rideFirmado'])
+    ->middleware(['signed:relative', 'throttle:60,1'])
+    ->name('ride.publico');
+
+// Factura por WhatsApp. El webhook es público para Meta pero exige la firma HMAC
+// X-Hub-Signature-256 (WHATSAPP_APP_SECRET); el vínculo del número requiere sesión.
+Route::get('/v1/whatsapp/webhook', [WhatsAppController::class, 'verificar']);
+Route::post('/v1/whatsapp/webhook', [WhatsAppController::class, 'recibir'])->middleware('throttle:120,1');
+Route::middleware(['auth:sanctum'])->prefix('v1/whatsapp')->group(function () {
+    Route::get('/vinculo', [WhatsAppController::class, 'estado']);
+    Route::post('/vinculo', [WhatsAppController::class, 'generarCodigo'])->middleware('throttle:10,1');
+    Route::delete('/vinculo', [WhatsAppController::class, 'desvincular']);
 });
 
 // Rutas del Dueño (SUPER_ADMIN)

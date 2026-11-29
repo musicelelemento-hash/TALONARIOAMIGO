@@ -9,12 +9,22 @@ import { renderFacturadorRealista } from './FacturadorRealista.js';
 import { renderSuperAdminPanel } from './SuperAdminPanel.js';
 import { renderResellerPanel } from './ResellerPanel.js';
 import { renderTomosModal } from './TomosModal.js';
+import { renderWhatsAppModal } from './WhatsAppModal.js';
 import { api } from '../api.js';
+import { leerRucDeFoto } from '../services/rucFoto.js';
+import { setEstilo } from '../services/estilo.js';
 import { soundFx } from '../services/soundFx.js';
 import { voiceDictation } from '../services/voiceDictation.js';
 import { gravityScanner } from '../services/gravityScanner.js';
 import { offlineQueue } from '../services/offlineQueue.js';
 import { invoiceValidator } from '../services/invoiceValidator.js';
+import { abrirChatFactura } from './ChatFactura.js';
+import { esperarConDeshacer, segundosDeshacer, hayCuentaActiva } from './EmitirConDeshacer.js';
+import { emisionHoy } from '../services/emisionHoy.js';
+import { calcularTotales, redondear2 } from '../services/interpreteFactura.js';
+import { renderCaja, montarCaja, estadoCajaInicial } from './ModoCaja.js';
+import { esTabletHorizontal } from '../services/cajaLogica.js';
+import { renderHoy } from './FacturadorRealista.js';
 import { printThermalTicket, setThermalWidth, getThermalWidth } from './ThermalTicket.js';
 
 function escapeHtml(value) {
@@ -59,6 +69,8 @@ export class AppManager {
             thermalWidth: getThermalWidth(), // 58mm o 80mm para ticket térmico POS
             lastReceipt: null,
             isTomosModalOpen: false,
+            isWhatsappModalOpen: false,
+            whatsappInfo: null,
             is3DModalOpen: false,
             activeTomoMonth: 'AGOSTO 2026',
             audioEnabled: soundFx.isSoundEnabled(),
@@ -137,12 +149,16 @@ export class AppManager {
                 if (this.state.currentRole === 'CLIENT') {
                     setTimeout(() => this.loadDemoSampleData(false), 250);
                 }
+                if (deepParams.get('view') === 'chat' && this.state.currentRole === 'CLIENT') {
+                    setTimeout(() => this.openChatFactura(), 600);
+                }
                 if (deepParams.get('view') === '3d') {
                     setTimeout(() => this.open3DExperienceModal(), 1000);
                 }
             }
         }
 
+        this.vigilarGiroDeCaja();
         window.appState = this;
     }
 
@@ -228,6 +244,24 @@ export class AppManager {
             return;
         }
 
+        if (this.state.vistaHoy !== false && !this.state.isShowingBlueCopy && this.state.experienceMode !== 'pro') {
+            const practica = !!(this.state.isDemoGuest || this.state.isDemoMode);
+            this.container.innerHTML = renderHoy(this.state, this.state.experienceMode, {
+                ...emisionHoy.resumen(practica),
+                pendientes: practica ? 0 : (this.state.offlinePendingCount || 0),
+                practica,
+            });
+            return;
+        }
+
+        // Tablet horizontal: la caja registradora en lugar del talonario (mismo flujo de emisión).
+        if (this.state.vistaCaja && !this.state.isShowingBlueCopy && esTabletHorizontal()) {
+            if (!this.state.caja) this.state.caja = estadoCajaInicial();
+            this.container.innerHTML = renderCaja(this);
+            montarCaja(this, this.container);
+            return;
+        }
+
         this.container.innerHTML = renderFacturadorRealista(this.state, this.state.currentDocNumber, this.state.experienceMode, this.state.isShowingBlueCopy);
         if (this.state.isTomosModalOpen) {
             this.container.innerHTML += renderTomosModal(
@@ -237,7 +271,18 @@ export class AppManager {
                 this.state.tomosSearchQuery
             );
         }
+        if (this.state.isWhatsappModalOpen) {
+            this.container.innerHTML += renderWhatsAppModal(this.state.whatsappInfo);
+        }
+        if (!this.state.isShowingBlueCopy && !document.getElementById('chatf-root')) {
+            this.container.insertAdjacentHTML('beforeend',
+                '<button type="button" class="chatf-fab" onclick="window.appState.openChatFactura()">💬 Facturar escribiendo</button>');
+        }
         this.setupTactilePaperInteractions();
+        // El total que trae el HTML es fijo: se recalcula al mostrar la pantalla para que siempre
+        // incluya el IVA igual que la factura que llega al SRI.
+        if (document.getElementById('realista-items-body')) this.recalculateTotals();
+        if (this.state.cajaPendiente) this.traerCajaAlFacturador();
     }
 
     // CAMBIO DE ROL OPERATIVO (CLIENT / RESELLER / SUPER_ADMIN)
@@ -499,7 +544,7 @@ export class AppManager {
         const emailInput = document.getElementById('cliente-email-input');
 
         if (nomInput) nomInput.value = 'Juan Alberto Pérez Gómez';
-        if (rucInput) rucInput.value = '0928374615';
+        if (rucInput) rucInput.value = '0928374610';
         if (dirInput) dirInput.value = 'Av. 9 de Octubre y Boyacá, Guayaquil';
         if (telInput) telInput.value = '0981234567';
         if (emailInput) emailInput.value = 'juan.perez@ejemplo.com';
@@ -720,6 +765,47 @@ export class AppManager {
         }
     }
 
+    // FACTURA POR WHATSAPP: vincular el número del comerciante con el bot
+    async openWhatsappModal() {
+        this.triggerHaptic(15);
+        this.state.isWhatsappModalOpen = true;
+        this.state.whatsappInfo = { cargando: true };
+        this.evaluateStateAndRender();
+        try {
+            this.state.whatsappInfo = await api.whatsappVinculo();
+        } catch (err) {
+            this.state.whatsappInfo = { error: err.message || 'No pudimos revisar tu WhatsApp. Revisa tu internet.' };
+        }
+        if (this.state.isWhatsappModalOpen) this.evaluateStateAndRender();
+    }
+
+    closeWhatsappModal() {
+        this.triggerHaptic(10);
+        this.state.isWhatsappModalOpen = false;
+        this.state.whatsappInfo = null;
+        this.evaluateStateAndRender();
+    }
+
+    async generarCodigoWhatsapp() {
+        this.triggerHaptic(20);
+        this.state.whatsappInfo = { cargando: true };
+        this.evaluateStateAndRender();
+        try {
+            this.state.whatsappInfo = await api.generarCodigoWhatsapp();
+        } catch (err) {
+            this.state.whatsappInfo = { error: err.message || 'No pudimos generar tu código. Intenta de nuevo.' };
+        }
+        this.evaluateStateAndRender();
+    }
+
+    async desvincularWhatsapp() {
+        if (!window.confirm('¿Desconectar este WhatsApp? Ya no podrás facturar desde ese número.')) return;
+        try {
+            await api.desvincularWhatsapp();
+        } catch (_err) { /* se refresca el estado abajo */ }
+        await this.openWhatsappModal();
+    }
+
     // GESTIÓN DE TOMOS FÍSICOS (PRINCIPIO 13)
     async openTomosModal() {
         this.triggerHaptic(15);
@@ -748,15 +834,14 @@ export class AppManager {
         this.evaluateStateAndRender();
     }
 
-    shareHistoricalFactura(num, cliente, total, claveAcceso = '') {
+    shareHistoricalFactura(num, cliente, total, rideUrl = '') {
         this.triggerHaptic(15);
-        const msg = `*COMPROBANTE ARCHIVADO — TALONARIO AMIGO SRI*\n\n`
-            + ` *Factura Electrónica:* N° ${num}\n`
-            + ` *Cliente:* ${cliente}\n`
-            + ` *Total Facturado:* ${total}\n`
-            + `✓ *Estado SRI:* AUTORIZADO\n`
-            + (claveAcceso ? ` *Clave de Acceso:* ${claveAcceso}\n` : '')
-            + `\n_Copia fiel archivada en tu talonario digital._`;
+        const emisorNombre = this.state.user?.emisor?.razon_social || this.state.emisor?.razon_social || '';
+        // Mismo mensaje simple que tras emitir: sin jerga técnica.
+        const msg = `Hola${cliente ? ' ' + cliente : ''}, te envío tu factura N° ${num}`
+            + (emisorNombre ? ` de ${emisorNombre}` : '')
+            + ` por ${total}.`
+            + (rideUrl ? ` Puedes verla aquí: ${rideUrl}` : '');
         const waUrl = `https://wa.me/?text=${encodeURIComponent(msg)}`;
         window.open(waUrl, '_blank');
         this.showToast('Compartiendo comprobante por WhatsApp...');
@@ -800,9 +885,9 @@ export class AppManager {
                 { id: '2026-07', anio_mes: '2026-07', nombre: 'JULIO 2026', hojas_count: 5, total_monto: 420.00 }
             ];
             this.state.comprobantesList = [
-                { secuencial: '000000126', numero_comprobante: '001-001-000000126', fecha_emision: '2026-08-28', cliente_nombre: 'Juan Alberto Pérez Gómez', cliente_identificacion: '0928374615', importe_total: 85.00, estado: 'AUTORIZADO', clave_acceso: '2808202601092837461500110010010000001261234567812' },
-                { secuencial: '000000125', numero_comprobante: '001-001-000000125', fecha_emision: '2026-08-28', cliente_nombre: 'María Elena Loor', cliente_identificacion: '1309876543', importe_total: 45.00, estado: 'AUTORIZADO', clave_acceso: '2808202601130987654300110010010000001251234567819' },
-                { secuencial: '000000124', numero_comprobante: '001-001-000000124', fecha_emision: '2026-08-27', cliente_nombre: 'Ab. Carlos Zambrano', cliente_identificacion: '1712345678', importe_total: 24.50, estado: 'AUTORIZADO', clave_acceso: '2708202601171234567800110010010000001241234567813' }
+                { secuencial: '000000126', numero_comprobante: '001-001-000000126', fecha_emision: '2026-08-28', cliente_nombre: 'Juan Alberto Pérez Gómez', cliente_identificacion: '0928374610', importe_total: 85.00, estado: 'AUTORIZADO', clave_acceso: '2808202601092837461000110010010000001261234567812' },
+                { secuencial: '000000125', numero_comprobante: '001-001-000000125', fecha_emision: '2026-08-28', cliente_nombre: 'María Elena Loor', cliente_identificacion: '1309876546', importe_total: 45.00, estado: 'AUTORIZADO', clave_acceso: '2808202601130987654600110010010000001251234567819' },
+                { secuencial: '000000124', numero_comprobante: '001-001-000000124', fecha_emision: '2026-08-27', cliente_nombre: 'Ab. Carlos Zambrano', cliente_identificacion: '1712345675', importe_total: 24.50, estado: 'AUTORIZADO', clave_acceso: '2708202601171234567500110010010000001241234567813' }
             ];
             this.evaluateStateAndRender();
             return;
@@ -1078,6 +1163,7 @@ export class AppManager {
         this.state.isShowingBlueCopy = false;
         this.state.currentDocNumber += 1;
         this.state.tranquiloStep = 1; // Nueva hoja: reinicia el wizard Tranquilo
+        this.state.vistaHoy = true; // vuelve a "Hoy" para ver cómo va el día
         soundFx.playPaperSlide();
         this.evaluateStateAndRender();
 
@@ -1183,17 +1269,9 @@ export class AppManager {
         const emisorNombre = this.state.user?.emisor?.razon_social || this.state.emisor?.razon_social || 'Emisor';
         const docNum = rc ? rc.secuencial : String(this.state.currentDocNumber).padStart(9, '0');
         const total = rc ? rc.total : '';
-        const clienteNombre = rc?.cliente?.nombre || 'Cliente Frecuente';
-        const clave = rc?.claveAcceso || '';
-
-        const msg = `*COMPROBANTE ELECTRÓNICO — TALONARIO AMIGO SRI*\n\n`
-            + ` *Emisor:* ${emisorNombre}\n`
-            + ` *Documento:* Nota de Venta N° 001-001-${docNum}\n`
-            + ` *Cliente:* ${clienteNombre}\n`
-            + ` *Total a Pagar:* ${total}\n`
-            + ` *Clave de Acceso SRI:*\n${clave}\n\n`
-            + `_Comprobante emitido electrónicamente y autorizado por el SRI._\n`
-            + `_¡Gracias por su preferencia!_`;
+        const num = `001-001-${docNum}`;
+        const aqui = rc?.rideUrl ? ` Puedes verla aquí: ${rc.rideUrl}` : '';
+        const msg = `Hola, te envío tu factura N° ${num} de ${emisorNombre} por ${total}.${aqui}`;
 
         const waUrl = `https://wa.me/?text=${encodeURIComponent(msg)}`;
         window.open(waUrl, '_blank');
@@ -1218,6 +1296,49 @@ export class AppManager {
         }
     }
 
+    // FACTURA POR CHAT: abre la pantalla de chat sobre el facturador (cerrar vuelve al facturador)
+    openChatFactura() {
+        document.querySelector('.chatf-fab')?.remove();
+        abrirChatFactura({
+            practica: !!(this.state.isDemoGuest || this.state.isDemoMode),
+            segundosDeshacer: segundosDeshacer(this.state.experienceMode),
+            emitir: (payload, extra) => this.emitirDesdeChat(payload, extra),
+            onClose: () => {
+                if (this.state.emitioDesdeChat) { this.state.emitioDesdeChat = false; this.state.vistaHoy = true; }
+                this.evaluateStateAndRender();
+            },
+        });
+    }
+
+    // Emite lo confirmado en el chat con el mismo camino que el facturador y avanza la hoja.
+    async emitirDesdeChat(payload, extra = {}) {
+        const preFlight = invoiceValidator.validatePreFlight(payload, this.state);
+        if (!preFlight.valid) {
+            const cedulaMala = /c[eé]dula/i.test(preFlight.title || '');
+            return {
+                ok: false,
+                error: cedulaMala
+                    ? `Revisa la cédula de ${payload.cliente.nombre}: ese número no es válido. Corrígela y escribe la factura otra vez.`
+                    : `${preFlight.title}. ${preFlight.message}`
+            };
+        }
+        const res = await this.emitirPayload(payload);
+        if (!res) return { ok: false, error: 'Revisa el aviso en pantalla e inténtalo de nuevo.' };
+
+        const secuencial = String(res.secuencial || this.state.currentDocNumber).padStart(9, '0');
+        this.state.currentDocNumber += 1; // nueva hoja, como al pasar la copia azul
+        soundFx.playStamp();
+        this.triggerHaptic([40, 20, 60]);
+        this.registrarHoy(res, extra.total);
+        this.state.emitioDesdeChat = true;
+        return {
+            ok: true,
+            numero: `001-001-${secuencial}`,
+            practica: !!res.isDemo,
+            offline: res.estado === 'OFFLINE_LOCAL',
+        };
+    }
+
     // Recolecta el payload de emisión desde el formulario del talonario (cliente + items)
     collectEmitPayload() {
         const nombre = document.getElementById('cliente-nombre-input')?.value.trim() || '';
@@ -1240,10 +1361,184 @@ export class AppManager {
         return { cliente: { nombre, identificacion, direccion, telefono, email }, items };
     }
 
+    // Anota la factura en el registro local de "Hoy" (solo total y estado, sin datos personales).
+    registrarHoy(res, total) {
+        emisionHoy.registrar({
+            total,
+            practica: !!res.isDemo,
+            offline: res.estado === 'OFFLINE_LOCAL',
+        });
+    }
+
+    // Botón único de la pantalla "Hoy".
+    irANuevaFactura() {
+        this.triggerHaptic(15);
+        this.state.vistaHoy = false;
+        // En tablet horizontal se abre la caja; en celular y tablet vertical, el talonario de siempre.
+        this.state.vistaCaja = esTabletHorizontal();
+        if (this.state.vistaCaja && !this.state.caja) this.state.caja = estadoCajaInicial();
+        this.evaluateStateAndRender();
+    }
+
+    // Desde la caja, "← Hoy": vuelve a la pantalla Hoy sin perder lo cargado.
+    volverAHoyDesdeCaja() {
+        this.state.vistaCaja = false;
+        this.state.vistaHoy = true;
+        this.evaluateStateAndRender();
+    }
+
+    // Si la tablet se gira a vertical estando en la caja, pasa lo cargado al talonario normal.
+    vigilarGiroDeCaja() {
+        if (typeof window === 'undefined' || !window.matchMedia) return;
+        const mq = window.matchMedia('(min-width: 900px) and (orientation: landscape)');
+        const alCambiar = () => {
+            if (!this.state.vistaCaja || mq.matches) return;
+            this.state.cajaPendiente = this.state.caja;
+            this.state.vistaCaja = false;
+            this.state.caja = null;
+            this.evaluateStateAndRender();
+        };
+        if (mq.addEventListener) mq.addEventListener('change', alCambiar);
+    }
+
+    // Pasa cliente y productos de la caja a las filas del talonario (solo si hay dónde ponerlos).
+    traerCajaAlFacturador() {
+        const caja = this.state.cajaPendiente;
+        this.state.cajaPendiente = null;
+        const tbody = document.getElementById('realista-items-body');
+        if (!caja || !tbody) return;
+        if (caja.cliente && caja.cliente.identificacion !== '9999999999999') {
+            const nom = document.getElementById('cliente-nombre-input');
+            const ruc = document.getElementById('cliente-ruc-input');
+            if (nom) nom.value = caja.cliente.nombre;
+            if (ruc) ruc.value = caja.cliente.identificacion;
+        }
+        if (!caja.lineas?.length) return;
+        // La caja reemplaza las filas de ejemplo o vacías del talonario.
+        tbody.innerHTML = '';
+        caja.lineas.forEach((l) => this.addQuickProduct(l.nombre, l.precio, l.cantidad));
+    }
+
+    // Emite lo que hay en la caja con el MISMO camino que el talonario: revisión, cuenta de
+    // Deshacer, emitirPayload y copia azul. Devuelve true si se emitió.
+    async emitirDesdeCaja(payload, total) {
+        if (hayCuentaActiva() || this.state.emitiendoAhora) return false;
+        const preFlight = invoiceValidator.validatePreFlight(payload, this.state);
+        if (!preFlight.valid) {
+            this.triggerHaptic([60, 40, 80]);
+            this.showToast(` ${preFlight.title}: ${preFlight.message}`);
+            return false;
+        }
+        this.state.emitiendoAhora = true;
+        try {
+            const decision = await esperarConDeshacer({ segundos: segundosDeshacer(this.state.experienceMode) }).promesa;
+            if (decision === 'cancelado') return false;
+            if (decision === 'deshacer') {
+                this.triggerHaptic(20);
+                this.showToast('Listo, no se emitió nada. Cambia lo que necesites y vuelve a emitir.');
+                return false;
+            }
+            this.showToast('Firmando y procesando…');
+            const res = await this.emitirPayload(payload);
+            if (!res) return false;
+            this.registrarHoy(res, total);
+            soundFx.playStamp();
+            this.triggerHaptic([40, 20, 60]);
+            const secuencial = String(res.secuencial || this.state.currentDocNumber).padStart(9, '0');
+            this.state.lastReceipt = {
+                cliente: payload.cliente,
+                items: payload.items,
+                total: `$${Number(total).toFixed(2)}`,
+                secuencial,
+                claveAcceso: res.claveAcceso || '',
+                numeroAutorizacion: res.numeroAutorizacion || '',
+                offline: res.estado === 'OFFLINE_LOCAL',
+                practica: !!res.isDemo,
+                rideUrl: res.ride_url || '',
+                emailEnviado: !!res.email_enviado,
+            };
+            this.showToast(res.isDemo
+                ? `¡Listo! Factura N° 001-001-${secuencial} hecha en Modo Práctica (no llegó al SRI).`
+                : (res.estado === 'OFFLINE_LOCAL'
+                    ? `Sin conexión: Factura N° 001-001-${secuencial} guardada en tu talonario local.`
+                    : `Factura N° 001-001-${secuencial} ${res.estado === 'AUTORIZADO' ? 'autorizada' : 'enviada'} por el SRI.`));
+            this.state.vistaCaja = false;
+            this.state.caja = null;
+            this.state.isShowingBlueCopy = true;
+            this.evaluateStateAndRender();
+            if (this.blueCopyTimer) clearTimeout(this.blueCopyTimer);
+            this.blueCopyTimer = setTimeout(() => {
+                if (this.state.isShowingBlueCopy) this.finishBlueCopyPreview();
+            }, res.isDemo ? 8000 : 3500);
+            return true;
+        } catch (e) {
+            this.showToast(' ' + (e.message || 'No se pudo emitir la factura. Inténtalo otra vez.'));
+            return false;
+        } finally {
+            this.state.emitiendoAhora = false;
+        }
+    }
+
+    // Decide cómo emitir un payload: práctica simulada, cola offline o emisión real.
+    // Devuelve la respuesta (res), o null si el error ya se avisó al usuario.
+    async emitirPayload(payload) {
+        let res;
+        if (this.state.isDemoGuest || this.state.isDemoMode) {
+            // Modo Demostración Interactivo: Simulación completa legal de emisión al SRI
+            const demoSecuencial = String(this.state.currentDocNumber).padStart(9, '0');
+            res = {
+                secuencial: demoSecuencial,
+                claveAcceso: '290920260107020653190011001001' + demoSecuencial + '1234567814',
+                estado: 'AUTORIZADO',
+                numeroAutorizacion: '290920260107020653190011001001' + demoSecuencial + '1234567814',
+                fechaAutorizacion: new Date().toISOString(),
+                isDemo: true
+            };
+        } else if (!offlineQueue.isOnline()) {
+            // Modo Rural Offline: Guarda en talonario local sin error
+            offlineQueue.enqueue(payload);
+            this.state.offlinePendingCount = offlineQueue.getPendingCount();
+            const offlineSecuencial = String(this.state.currentDocNumber).padStart(9, '0');
+            res = {
+                secuencial: offlineSecuencial,
+                claveAcceso: 'OFFLINE-' + Date.now() + '-RURAL-SRI',
+                estado: 'OFFLINE_LOCAL',
+                numeroAutorizacion: 'PENDIENTE_SINCRONIZACION'
+            };
+        } else {
+            try {
+                res = await api.emitirFactura(payload);
+            } catch (netErr) {
+                // Si se pierde la conexión durante el envío, encola localmente sin bloquear al comerciante
+                if (!navigator.onLine || netErr.message?.includes('Failed to fetch') || netErr.message?.includes('NetworkError')) {
+                    offlineQueue.enqueue(payload);
+                    this.state.offlinePendingCount = offlineQueue.getPendingCount();
+                    const offlineSecuencial = String(this.state.currentDocNumber).padStart(9, '0');
+                    res = {
+                        secuencial: offlineSecuencial,
+                        claveAcceso: 'OFFLINE-' + Date.now() + '-RURAL-SRI',
+                        estado: 'OFFLINE_LOCAL',
+                        numeroAutorizacion: 'PENDIENTE_SINCRONIZACION'
+                    };
+                } else {
+                    // Diagnóstico inteligente del error con Agente 20
+                    const diag = invoiceValidator.diagnosticarError(netErr);
+                    this.triggerHaptic([70, 40, 70]);
+                    this.showToast(` ${diag.titulo}: ${diag.mensaje}`);
+                    if (diag.isSignatureError) {
+                        this.openOnboardingModal();
+                    }
+                    return null;
+                }
+            }
+        }
+        return res;
+    }
+
     // SECUENCIA DE EMISIÓN REAL CON DESPRENDIMIENTO 3D Y REVELADO DE COPIA AZUL (PRINCIPIO 12 & COLA OFFLINE)
     async executeEmit3DSequence() {
+        if (hayCuentaActiva() || this.state.emitiendoAhora) return;
         this.triggerHaptic([40, 30, 80]);
-        this.showToast('Firmando y procesando en el talonario…');
 
         let payload;
         try {
@@ -1270,56 +1565,24 @@ export class AppManager {
                 return;
             }
 
-            let res;
-            if (this.state.isDemoGuest || this.state.isDemoMode) {
-                // Modo Demostración Interactivo: Simulación completa legal de emisión al SRI
-                const demoSecuencial = String(this.state.currentDocNumber).padStart(9, '0');
-                res = {
-                    secuencial: demoSecuencial,
-                    claveAcceso: '290920260107020653190011001001' + demoSecuencial + '1234567814',
-                    estado: 'AUTORIZADO',
-                    numeroAutorizacion: '290920260107020653190011001001' + demoSecuencial + '1234567814',
-                    fechaAutorizacion: new Date().toISOString(),
-                    isDemo: true
-                };
-            } else if (!offlineQueue.isOnline()) {
-                // Modo Rural Offline: Guarda en talonario local sin error
-                offlineQueue.enqueue(payload);
-                this.state.offlinePendingCount = offlineQueue.getPendingCount();
-                const offlineSecuencial = String(this.state.currentDocNumber).padStart(9, '0');
-                res = {
-                    secuencial: offlineSecuencial,
-                    claveAcceso: 'OFFLINE-' + Date.now() + '-RURAL-SRI',
-                    estado: 'OFFLINE_LOCAL',
-                    numeroAutorizacion: 'PENDIENTE_SINCRONIZACION'
-                };
-            } else {
-                try {
-                    res = await api.emitirFactura(payload);
-                } catch (netErr) {
-                    // Si se pierde la conexión durante el envío, encola localmente sin bloquear al comerciante
-                    if (!navigator.onLine || netErr.message?.includes('Failed to fetch') || netErr.message?.includes('NetworkError')) {
-                        offlineQueue.enqueue(payload);
-                        this.state.offlinePendingCount = offlineQueue.getPendingCount();
-                        const offlineSecuencial = String(this.state.currentDocNumber).padStart(9, '0');
-                        res = {
-                            secuencial: offlineSecuencial,
-                            claveAcceso: 'OFFLINE-' + Date.now() + '-RURAL-SRI',
-                            estado: 'OFFLINE_LOCAL',
-                            numeroAutorizacion: 'PENDIENTE_SINCRONIZACION'
-                        };
-                    } else {
-                        // Diagnóstico inteligente del error con Agente 20
-                        const diag = invoiceValidator.diagnosticarError(netErr);
-                        this.triggerHaptic([70, 40, 70]);
-                        this.showToast(` ${diag.titulo}: ${diag.mensaje}`);
-                        if (diag.isSignatureError) {
-                            this.openOnboardingModal();
-                        }
-                        return;
-                    }
-                }
+            // Cuenta regresiva ANTES de emitir: si toca Deshacer, no se llama a nada.
+            const totalPantalla = parseFloat(String(document.getElementById('grand-total-display')?.innerText || '').replace(/[^0-9.]/g, '')) || 0;
+            this.state.emitiendoAhora = true;
+            const decision = await esperarConDeshacer({ segundos: segundosDeshacer(this.state.experienceMode) }).promesa;
+            this.state.emitiendoAhora = false;
+            if (decision === 'cancelado') return;
+            if (decision === 'deshacer') {
+                this.triggerHaptic(20);
+                this.showToast('Listo, no se emitió nada. Corrige lo que necesites y vuelve a emitir.');
+                return;
             }
+            this.showToast('Firmando y procesando en el talonario…');
+
+            this.state.emitiendoAhora = true;
+            const res = await this.emitirPayload(payload);
+            this.state.emitiendoAhora = false;
+            if (!res) return;
+            this.registrarHoy(res, totalPantalla);
 
             const stampBadge = document.getElementById('stamp-sri-badge');
             if (stampBadge) {
@@ -1349,11 +1612,15 @@ export class AppManager {
                 total: document.getElementById('grand-total-display')?.innerText || '$85.00',
                 secuencial: secuencial,
                 claveAcceso: res.claveAcceso || '',
-                numeroAutorizacion: res.numeroAutorizacion || ''
+                numeroAutorizacion: res.numeroAutorizacion || '',
+                offline: res.estado === 'OFFLINE_LOCAL',
+                practica: !!res.isDemo,
+                rideUrl: res.ride_url || '',
+                emailEnviado: !!res.email_enviado
             };
 
             if (res.isDemo) {
-                this.showToast(`¡HOJA DESPRENDIDA! Factura N° 001-001-${secuencial} autorizada (Demo). Mostrando Copia Azul.`);
+                this.showToast(`¡Listo! Factura N° 001-001-${secuencial} hecha en Modo Práctica (no llegó al SRI).`);
             } else if (res.estado === 'OFFLINE_LOCAL') {
                 this.showToast(`Sin conexión: Comprobante N° 001-001-${secuencial} guardado en tu talonario local.`);
             } else {
@@ -1375,6 +1642,7 @@ export class AppManager {
             }, 750);
 
         } catch (e) {
+            this.state.emitiendoAhora = false;
             this.triggerHaptic(50);
             const msg = (e.code === 'PENDING_ONBOARDING')
                 ? 'Completa tus datos tributarios (RUC, razón social) antes de emitir.'
@@ -1390,8 +1658,13 @@ export class AppManager {
     // CÁLCULO DINÁMICO DE TOTALES
     recalculateTotals() {
         const rows = document.querySelectorAll('#realista-items-body tr');
-        let grandTotal = 0;
+        let grandTotal;
 
+        // El total a cobrar debe ser EXACTAMENTE el de la factura que llega al SRI: el servidor
+        // suma el IVA 15 % a los precios, así que aquí se calcula igual (mismo redondeo que el
+        // chat y que EmisionService). Antes se mostraba el subtotal sin IVA y el comerciante
+        // cobraba de menos.
+        const items = [];
         rows.forEach(row => {
             const qtyInput = row.querySelector('td:nth-child(1) input');
             const priceInput = row.querySelector('td:nth-child(3) input');
@@ -1400,13 +1673,24 @@ export class AppManager {
             if (qtyInput && priceInput && totalCell) {
                 const qty = parseFloat(qtyInput.value) || 0;
                 const price = parseFloat(priceInput.value) || 0;
-                const rowTotal = qty * price;
-                totalCell.innerText = `$${rowTotal.toFixed(2)}`;
-                grandTotal += rowTotal;
+                totalCell.innerText = `$${redondear2(qty * price).toFixed(2)}`;
+                items.push({ cantidad: qty, precioUnitario: price });
             }
         });
 
+        const totales = calcularTotales(items);
+        grandTotal = totales.total;
         const totalDisplay = document.getElementById('grand-total-display');
+        let desglose = document.getElementById('grand-total-desglose');
+        if (totalDisplay && !desglose) {
+            desglose = document.createElement('div');
+            desglose.id = 'grand-total-desglose';
+            desglose.className = 'grand-total-desglose';
+            totalDisplay.insertAdjacentElement('afterend', desglose);
+        }
+        if (desglose) {
+            desglose.innerText = `Subtotal $${totales.subtotal.toFixed(2)} + IVA 15 % $${totales.iva.toFixed(2)}`;
+        }
         if (totalDisplay) {
             totalDisplay.innerText = `$${grandTotal.toFixed(2)}`;
             totalDisplay.style.transform = 'scale(1.1)';
@@ -1422,8 +1706,8 @@ export class AppManager {
             toast.style.cssText = `
                 position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
                 background: #0F172A; color: white; padding: 12px 20px; border-radius: 10px;
-                font-family: var(--font-sans); font-size: 13px; font-weight: 800;
-                box-shadow: 0 8px 24px rgba(0,0,0,0.3); z-index: 1000; border: 1.5px solid #1A1A1A;
+                font-family: var(--font-sans); font-size: 16px; font-weight: 800;
+                box-shadow: 0 8px 24px rgba(0,0,0,0.3); z-index: 10001; border: 1.5px solid #1A1A1A;
                 text-align: center; max-width: 90%; animation: paperEntrance 0.3s ease;
             `;
             document.body.appendChild(toast);
@@ -1488,180 +1772,266 @@ export class AppManager {
         this.evaluateStateAndRender();
     }
 
-    openRegister() {
-        this.container.innerHTML = renderRegisterScreen();
+    /* ------------------------------------------------------------------
+     * Asistente de registro en 3 pasos (ver RegisterScreen.js).
+     * Paso 1: RUC (PDF/foto) + cuenta · Paso 2: firma · Paso 3: estilo · 4: ¡Listo!
+     * En modo práctica (sin servidor) se recorre entero sin llamadas reales.
+     * ------------------------------------------------------------------ */
+    _regVacio() {
+        return {
+            paso: 1,
+            datos: { nombre: '', ruc: '', direccion: '', regimen: 'RIMPE_POPULAR' },
+            cuenta: { email: '', password: '' },
+            leido: false, manual: false, archivo: '',
+            estado: '', estadoTipo: 'info',
+            registrado: false, offline: false,
+            firmaOk: false, firmaNombre: '', firmaFile: null,
+            estilo: '', user: null,
+        };
     }
 
-    // Auto-registro de usuario normal: crea cuenta + facturador (emisor) + activa talonario.
-    async handleRegister() {
+    openRegister() {
+        this.reg = this._regVacio();
+        this._regPintar();
+    }
+
+    _regPintar() {
+        this.container.innerHTML = renderRegisterScreen(this.reg);
+        window.scrollTo(0, 0);
+    }
+
+    _regEstado(sel, texto, tipo) {
+        const el = document.getElementById(sel);
+        if (el) { el.textContent = texto; el.className = 'reg-estado ' + tipo; }
+    }
+
+    _regLeerCampos() {
+        const v = (id) => document.getElementById(id)?.value;
+        const r = this.reg;
+        if (document.getElementById('reg-nombre')) {
+            r.datos = {
+                nombre: (v('reg-nombre') || '').trim(),
+                ruc: (v('reg-ruc') || '').trim(),
+                direccion: (v('reg-direccion') || '').trim(),
+                regimen: v('reg-regimen') || 'GENERAL',
+            };
+            r.cuenta = { email: (v('reg-email') || '').trim(), password: v('reg-pass') || '' };
+        }
+    }
+
+    regManual() {
+        this._regLeerCampos();
+        this.reg.manual = true;
+        this._regPintar();
+    }
+
+    regAtras() {
+        this.triggerHaptic(10);
+        if (this.reg.paso > 1) {
+            this.reg.paso -= 1;
+            this.reg.estado = '';
+            this._regPintar();
+        }
+    }
+
+    // Lee el RUC desde PDF (texto del certificado) o foto (OCR). Si no se entiende, se completa a mano.
+    async regLeerRuc(input) {
+        const file = input.files && input.files[0];
+        if (!file) return;
+        this._regLeerCampos();
+        const r = this.reg;
+        r.archivo = file.name;
+        this._regEstado('reg-ruc-estado', 'Leyendo tu certificado, un momento…', 'info');
+        const mapa = { 'RIMPE Negocio Popular': 'RIMPE_POPULAR', 'RIMPE Emprendedor': 'RIMPE_EMPRENDEDOR', General: 'GENERAL' };
+        let lectura = { ruc: '', nombre: '', direccion: '', regimen: '' };
+        try {
+            if (/pdf/i.test(file.type) || /\.pdf$/i.test(file.name)) {
+                // Carga perezosa: pdfjs-dist (~480 KB) solo se descarga al subir un certificado de RUC.
+                const { extractDataFromSriPdf } = await import('../services/sriPdf.js');
+                const d = await extractDataFromSriPdf(file);
+                lectura = {
+                    ruc: d.ruc || '',
+                    nombre: d.apellidos_nombres && d.apellidos_nombres !== 'CONTRIBUYENTE' ? d.apellidos_nombres : '',
+                    direccion: d.direccion && !/no detectada/i.test(d.direccion) ? d.direccion : '',
+                    regimen: mapa[d.regimen] || '',
+                };
+            } else {
+                lectura = await leerRucDeFoto(file);
+            }
+        } catch (e) {
+            console.warn('[Registro] No se pudo leer el archivo del RUC:', e);
+        }
+        const dt = r.datos;
+        if (lectura.ruc) dt.ruc = lectura.ruc;
+        if (lectura.nombre) dt.nombre = lectura.nombre;
+        if (lectura.direccion) dt.direccion = lectura.direccion;
+        if (lectura.regimen) dt.regimen = lectura.regimen;
+        const completo = lectura.ruc && lectura.nombre && lectura.direccion;
+        r.leido = true;
+        if (completo) {
+            r.estado = 'Listo, ya llenamos tus datos. Revísalos y toca «Seguir».';
+            r.estadoTipo = 'ok';
+        } else if (lectura.ruc || lectura.nombre) {
+            r.estado = 'Leímos una parte. Completa lo que falte aquí abajo.';
+            r.estadoTipo = 'info';
+        } else {
+            r.estado = 'No pudimos leer bien el archivo. Escribe tus datos aquí abajo, es rápido.';
+            r.estadoTipo = 'mal';
+        }
+        this._regPintar();
+    }
+
+    _regErrorPaso1(msg) {
+        this.triggerHaptic(50);
+        const el = document.getElementById('reg-error');
+        if (el) el.textContent = msg;
+        const b = document.getElementById('reg-principal');
+        if (b) { b.disabled = false; b.textContent = 'Seguir'; }
+    }
+
+    async regSiguiente() {
         this.triggerHaptic(20);
-        const name = document.getElementById('reg-name')?.value?.trim();
-        const email = document.getElementById('reg-email')?.value?.trim();
-        const password = document.getElementById('reg-pass')?.value;
-        let ruc = document.getElementById('reg-ruc')?.value?.trim();
-        const razon_social = document.getElementById('reg-nombre')?.value?.trim();
-        const direccion_matriz = document.getElementById('reg-direccion')?.value?.trim();
-        const tipo_regimen = document.getElementById('reg-regimen')?.value || 'GENERAL';
-        const p12 = document.getElementById('reg-p12')?.files[0];
-        const clave = document.getElementById('reg-clave')?.value;
-        const errEl = document.getElementById('reg-error-msg');
-        const submitBtn = document.getElementById('btn-submit-register');
+        const r = this.reg;
+        if (r.paso === 1) return this._regPaso1();
+        if (r.paso === 2) return this._regPaso2();
+        if (r.paso === 3) { r.paso = 4; this._regPintar(); soundFx.playStamp(); }
+    }
 
-        const showError = (msg) => {
-            this.triggerHaptic(50);
-            if (errEl) {
-                errEl.innerText = msg;
-                errEl.style.display = 'block';
-            }
-            this.showToast(' ' + msg);
-            if (submitBtn) {
-                submitBtn.disabled = false;
-                submitBtn.innerHTML = '<span>CREAR MI FACTURADOR + PAGAR</span>';
-                submitBtn.style.opacity = '1';
-            }
-        };
-
-        if (errEl) errEl.style.display = 'none';
-
-        if (!name || !email || !password || !ruc || !razon_social || !direccion_matriz) {
-            showError('Completa todos los campos obligatorios del facturador.');
+    async _regPaso1() {
+        const r = this.reg;
+        this._regLeerCampos();
+        if (!r.leido && !r.manual) {
+            this._regErrorPaso1('Primero sube el PDF o la foto de tu RUC, o toca «No tengo el papel».');
             return;
         }
+        const { nombre, direccion, regimen } = r.datos;
+        let { ruc } = r.datos;
+        if (/^\d{10}$/.test(ruc)) ruc += '001';
+        if (!nombre || !direccion) { this._regErrorPaso1('Falta el nombre o la dirección de tu negocio.'); return; }
+        if (!/^\d{13}$/.test(ruc)) { this._regErrorPaso1('El RUC tiene 13 números. Revísalo, por favor.'); return; }
+        if (!/^\S+@\S+\.\S+$/.test(r.cuenta.email)) { this._regErrorPaso1('Escribe un correo válido, por ejemplo nombre@gmail.com.'); return; }
+        if (r.cuenta.password.length < 6) { this._regErrorPaso1('La contraseña necesita al menos 6 letras o números.'); return; }
+        r.datos.ruc = ruc;
 
-        // Si ingresó cédula de 10 dígitos, añadir automáticamente 001 para RUC ecuatoriano
-        if (ruc.length === 10) {
-            ruc = ruc + '001';
-            const rucInput = document.getElementById('reg-ruc');
-            if (rucInput) rucInput.value = ruc;
-        }
-
-        if (ruc.length !== 13) {
-            showError('El RUC debe tener 13 dígitos numéricos (ej: 0928374615001).');
-            return;
-        }
-
-        if (password.length < 6) {
-            showError('La contraseña debe tener al menos 6 caracteres.');
-            return;
-        }
-
-        if (submitBtn) {
-            submitBtn.disabled = true;
-            submitBtn.innerHTML = '<span>Creando y activando facturador...</span>';
-            submitBtn.style.opacity = '0.75';
-        }
-
-        this.showToast('Creando tu facturador…');
-
-        const registerPayload = {
-            name,
-            email,
-            password,
-            ruc,
-            razon_social,
-            nombre_comercial: razon_social,
-            direccion_matriz,
-            tipo_regimen,
-            obligado_contabilidad: false,
-        };
-
-        let userResult;
-        let tokenResult;
+        const b = document.getElementById('reg-principal');
+        if (b) { b.disabled = true; b.textContent = 'Un momento…'; }
+        const emisorBase = { ruc, razon_social: nombre, nombre_comercial: nombre, direccion_matriz: direccion, tipo_regimen: regimen, obligado_contabilidad: false };
 
         try {
-            const res = await api.register(registerPayload);
-            userResult = res.user;
-            tokenResult = res.token;
-            if (tokenResult) localStorage.setItem('ta_auth_token', tokenResult);
-        } catch (apiErr) {
-            console.warn('[Register] API call returned error, proceeding with offline/local-first activation:', apiErr);
-            // Si el backend remoto está en proceso de despliegue o la conexión falla,
-            // activamos el facturador local-first para que el comerciante nunca quede bloqueado
-            userResult = {
-                id: Date.now(),
-                name,
-                email,
-                role: 'CLIENT',
-                status: 'ACTIVE',
-            };
-            tokenResult = 'local_session_' + Date.now();
-            localStorage.setItem('ta_auth_token', tokenResult);
+            if (!r.registrado) {
+                const res = await api.register({ name: nombre, email: r.cuenta.email, password: r.cuenta.password, ...emisorBase });
+                if (res.token) localStorage.setItem('ta_auth_token', res.token);
+                r.user = res.user;
+                r.registrado = true;
+            } else if (!r.offline) {
+                await api.setupEmisor({ ...emisorBase, contribuyente_especial: '', ambiente: '1' });
+            }
+        } catch (e) {
+            if (e.status === 422 && e.data && e.data.errors && e.data.errors.email) {
+                this._regErrorPaso1('Ese correo ya tiene una cuenta. Toca «Ya tengo cuenta» arriba para entrar.');
+                return;
+            }
+            if (e.status) {
+                console.warn('[Registro] El servidor no aceptó el registro:', e);
+                this._regErrorPaso1('Ahora no pudimos crear tu cuenta. Revisa los datos o toca «Que me ayude una persona».');
+                return;
+            }
+            // Sin conexión NO se finge una cuenta: la persona creería que ya está registrada y esa
+            // cuenta (con su contraseña) nunca existiría en el servidor. Se le dice la verdad y se
+            // conservan sus datos en pantalla para reintentar.
+            console.warn('[Registro] Sin conexión con el servidor:', e);
+            this._regErrorPaso1('No hay conexión a internet y todavía no creamos tu cuenta. Tus datos siguen aquí: revisa tu señal y toca «Seguir» otra vez. Mientras tanto puedes practicar desde la portada con «Probar el talonario ahora».');
+            return;
         }
+        r.paso = 2;
+        r.estado = '';
+        this._regPintar();
+    }
 
-        // Estructura de emisor para renderizado del talonario
+    regFirmaElegida(input) {
+        const f = input.files && input.files[0];
+        this.reg.firmaFile = f || null;
+        this.reg.firmaNombre = f ? f.name : '';
+        this.reg.firmaOk = false;
+        const n = document.getElementById('reg-p12-nombre');
+        if (n) n.textContent = f ? f.name : 'Toca aquí';
+        this._regEstado('reg-firma-estado', '', 'info');
+        const b = document.getElementById('reg-principal');
+        if (b) b.textContent = 'Revisar mi firma';
+    }
+
+    regSaltarFirma() {
+        this.reg.paso = 3;
+        this.reg.estado = '';
+        this._regPintar();
+    }
+
+    async _regPaso2() {
+        const r = this.reg;
+        if (r.firmaOk) { r.paso = 3; r.estado = ''; this._regPintar(); return; }
+        const clave = document.getElementById('reg-clave')?.value || '';
+        if (!r.firmaFile) { this.triggerHaptic(50); this._regEstado('reg-firma-estado', 'Elige primero el archivo de tu firma.', 'mal'); return; }
+        if (!clave) { this.triggerHaptic(50); this._regEstado('reg-firma-estado', 'Escribe la clave de tu firma.', 'mal'); return; }
+        if (r.offline) {
+            // Modo práctica: sin servidor no se puede revisar de verdad; se avisa y se sigue.
+            r.paso = 3; r.estado = ''; this._regPintar();
+            return;
+        }
+        const b = document.getElementById('reg-principal');
+        if (b) { b.disabled = true; b.textContent = 'Revisando tu firma…'; }
+        try {
+            const res = await api.uploadFirma(r.firmaFile, clave);
+            this.state.hasSignature = true;
+            r.firmaOk = true;
+            const cad = res && res.data && res.data.firma_expires_at ? ` Vence el ${String(res.data.firma_expires_at).slice(0, 10)}.` : '';
+            r.estado = 'Tu firma es válida y quedó guardada.' + cad;
+            r.estadoTipo = 'ok';
+            this._regPintar();
+        } catch (e) {
+            this.triggerHaptic(50);
+            const msg = e.status === 422
+                ? 'La clave no es correcta o el archivo no sirve. Revisa la clave y vuelve a intentar.'
+                : 'No pudimos revisar tu firma ahora. Revisa tu internet e intenta otra vez.';
+            this._regEstado('reg-firma-estado', msg, 'mal');
+            if (b) { b.disabled = false; b.textContent = 'Revisar mi firma'; }
+        }
+    }
+
+    regElegirEstilo(id) {
+        this.triggerHaptic(10);
+        this.reg.estilo = setEstilo(id);
+        document.querySelectorAll('[data-estilo-op]').forEach((el) => {
+            const on = el.getAttribute('data-estilo-op') === this.reg.estilo;
+            el.classList.toggle('sel', on);
+            el.setAttribute('aria-pressed', String(on));
+        });
+    }
+
+    // Entra al talonario con la cuenta recién creada
+    regFinalizar() {
+        const r = this.reg;
         const emisorData = {
-            ruc,
-            razon_social,
-            nombre_comercial: razon_social,
-            direccion_matriz,
-            tipo_regimen,
+            ruc: r.datos.ruc,
+            razon_social: r.datos.nombre,
+            nombre_comercial: r.datos.nombre,
+            direccion_matriz: r.datos.direccion,
+            tipo_regimen: r.datos.regimen,
             telefono: '0993050689',
             numero_autorizacion: 'PENDIENTE',
         };
-
-        userResult.emisor = emisorData;
-        localStorage.setItem('ta_auth_user', JSON.stringify(userResult));
+        const user = { ...(r.user || {}), emisor: emisorData };
+        localStorage.setItem('ta_auth_user', JSON.stringify(user));
         localStorage.setItem('ta_local_emisor', JSON.stringify(emisorData));
-
-        // Subida de firma si fue seleccionada
-        if (p12 && clave) {
-            try {
-                this.showToast('Vinculando tu firma electrónica...');
-                await api.uploadFirma(p12, clave);
-                this.state.hasSignature = true;
-            } catch (_firmaErr) {
-                console.warn('[Register] Firma .p12 upload queued or failed validation:', _firmaErr);
-                this.state.hasSignature = false;
-            }
-        } else {
-            this.state.hasSignature = false;
-        }
-
-        // Actualizar estado del AppManager para mostrar el facturador inmediatamente
+        this.state.hasSignature = !!r.firmaOk;
         this.state.currentRole = 'CLIENT';
-        this.state.user = userResult;
+        this.state.user = user;
         this.state.emisor = emisorData;
         this.state.isLoggedIn = true;
         this.state.isConfigured = true;
         this.state.isDemoGuest = false;
-
+        this.reg = null;
         soundFx.playStamp();
-        this.showToast('¡Tu facturador está listo y activado! Bienvenido.');
         this.evaluateStateAndRender();
-    }
-
-    // Autocompleta el registro desde el Certificado de RUC
-    async handleRegisterRucPdf(input) {
-        const file = input.files && input.files[0];
-        const statusEl = document.getElementById('reg-ruc-status');
-        if (!file) return;
-        if (statusEl) { statusEl.textContent = 'Analizando certificado…'; statusEl.style.color = '#1D4ED8'; }
-        try {
-            // Carga perezosa: pdfjs-dist (~480 KB) solo se descarga al subir un certificado de RUC.
-            const { extractDataFromSriPdf } = await import('../services/sriPdf.js');
-            const data = await extractDataFromSriPdf(file);
-            const set = (id, val) => { const el = document.getElementById(id); if (el && val && !el.value) el.value = val; };
-            set('reg-ruc', data.ruc);
-            set('reg-nombre', data.apellidos_nombres);
-            set('reg-direccion', data.direccion);
-            const reg = document.getElementById('reg-regimen');
-            const mapa = { 'RIMPE Negocio Popular': 'RIMPE_POPULAR', 'RIMPE Emprendedor': 'RIMPE_EMPRENDEDOR' };
-            if (reg && mapa[data.regimen]) reg.value = mapa[data.regimen];
-            if (statusEl) { statusEl.textContent = `✓ Datos detectados (${data.regimen})`; statusEl.style.color = '#16A34A'; }
-            this.showToast('✓ Certificado procesado: datos autocompletados.');
-        } catch (e) {
-            if (statusEl) { statusEl.textContent = ' ' + (e.message || 'Error'); statusEl.style.color = '#D90429'; }
-        }
-    }
-
-    async testRegisterSignature() {
-        this.triggerHaptic(10);
-        const p12 = document.getElementById('reg-p12')?.files[0];
-        const clave = document.getElementById('reg-clave')?.value;
-        const statusEl = document.getElementById('reg-firma-status');
-        if (!p12 || !clave) { this.showToast('Selecciona tu .p12 y su contraseña.'); return; }
-        if (statusEl) { statusEl.textContent = '✓ Firma seleccionada (se valida de verdad al confirmar).'; statusEl.style.color = '#16A34A'; }
-        this.showToast('✓ La firma se validará con el backend al crear tu cuenta.');
     }
 
     // Autocompleta la creación de cliente de la imprenta desde el Certificado de RUC
